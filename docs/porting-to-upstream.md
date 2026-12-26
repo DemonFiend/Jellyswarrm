@@ -124,12 +124,17 @@ correctness bug — check whether upstream fixed them, but do not drop them with
 | `c35b6c1` | Never close a client's socket over a dropped status snapshot |
 | `a3a92bc` | Let a reconnecting client recognise the queue it already has |
 | `fda9f5e` | Name every exit from the client websocket loop |
+| `cb3092f` | Let one client hold several sockets, and date the queue only when it changes |
 
 `54df2c3` is this document and `docs/plugin-federation.md`, `cb9be63` is a later revision
 of it, and `9767900` is this inventory plus the SyncPlay README's liveness invariant; none
 carries code.
 
-The last four SyncPlay entries are one story and port best together. A client whose socket
+`cb3092f` removes the cause of the churn described below and completes `a3a92bc`, which on its own is
+defeated by any ping or readiness report. Port the two together. Upstream still keeps one socket
+per session as of `87be82b`.
+
+The four SyncPlay entries before it are one story and port best together. A client whose socket
 churns makes the server resend the group and its play queue; the client reads the resend as a
 new playlist and restarts playback; each restart reports readiness to every member. So a
 single unstable client paused everyone. `a3a92bc` is the load-bearing one - it stops a
@@ -138,8 +143,8 @@ the cause answerable at all. Taking `a3a92bc` without `fda9f5e` leaves you with 
 blind spot this fork spent two deploys inside.
 
 Each commit message states the mechanism and the symptom; read it before deciding the commit is
-cosmetic. Eight of the nine are correctness fixes and `fda9f5e` is the diagnostics that made the last
-three of them findable. Seven of those eight produce no error of any kind when they regress;
+cosmetic. Nine of the ten are correctness fixes and `fda9f5e` is the diagnostics that made the last
+four of them findable. Eight of those nine produce no error of any kind when they regress;
 only `a6f600a` announces itself.
 
 ## Hazards
