@@ -331,7 +331,7 @@ pub async fn set_new_queue(
             } else {
                 group.transition_to_waiting(true);
             }
-            group.touch();
+            group.touch_queue();
 
             sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::NewPlaylist);
             if group.playlist.is_empty() {
@@ -369,7 +369,7 @@ pub async fn set_playlist_item(
                 group.set_position(0, Utc::now());
                 group.pending_position_ticks = Some(0);
                 group.transition_to_waiting(group.is_playing);
-                group.touch();
+                group.touch_queue();
                 sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::SetCurrentItem);
                 sync_state.broadcast_state_update(group, "SetPlaylistItem");
             }
@@ -398,7 +398,7 @@ pub async fn remove_from_playlist(
                 group.waiting_resume_playing = false;
                 group.set_position(0, Utc::now());
                 group.pending_position_ticks = None;
-                group.touch();
+                group.touch_queue();
                 sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::RemoveItems);
                 sync_state.broadcast_command(group, SendCommandType::Stop, None, 0);
                 sync_state.broadcast_state_update(group, "RemoveFromPlaylist");
@@ -434,7 +434,7 @@ pub async fn remove_from_playlist(
                 group.set_position(0, Utc::now());
                 group.pending_position_ticks = None;
             }
-            group.touch();
+            group.touch_queue();
             sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::RemoveItems);
             if group.playlist.is_empty() {
                 sync_state.broadcast_command(group, SendCommandType::Stop, None, 0);
@@ -478,7 +478,7 @@ pub async fn move_playlist_item(
                         .iter()
                         .position(|item| item.playlist_item_id == current_item_id);
                 }
-                group.touch();
+                group.touch_queue();
                 sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::MoveItem);
             }
         })
@@ -553,7 +553,7 @@ pub async fn queue_items(
             if group.playing_item_index.is_none() && !group.playlist.is_empty() {
                 group.playing_item_index = Some(0);
             }
-            group.touch();
+            group.touch_queue();
             sync_state.broadcast_queue_update(
                 group,
                 match mode {
@@ -855,7 +855,7 @@ fn navigate_playlist(
     group.set_position(0, Utc::now());
     group.pending_position_ticks = Some(0);
     group.transition_to_waiting(group.is_playing);
-    group.touch();
+    group.touch_queue();
     sync_state.broadcast_queue_update(group, queue_reason);
     sync_state.broadcast_state_update(group, state_reason);
 }
@@ -915,7 +915,7 @@ pub async fn set_repeat_mode(
         .syncplay
         .with_group_for_session(&session, move |group, sync_state| {
             group.repeat_mode = payload.mode;
-            group.touch();
+            group.touch_queue();
             sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::RepeatMode);
         })
         .await;
@@ -931,7 +931,7 @@ pub async fn set_shuffle_mode(
         .syncplay
         .with_group_for_session(&session, move |group, sync_state| {
             group.shuffle_mode = payload.mode;
-            group.touch();
+            group.touch_queue();
             sync_state.broadcast_queue_update(group, PlayQueueUpdateReason::ShuffleMode);
         })
         .await;

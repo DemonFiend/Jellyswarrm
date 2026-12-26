@@ -8,6 +8,14 @@ Group membership and synchronization live here. Client identity, WebSockets,
 and delivery are shared with remote control in the
 [sessions module](../../sessions/README.md).
 
+## Only a queue change may date the queue
+
+A client applies a play queue only when its `LastUpdate` is newer than the one
+it holds, and applying one restarts playback. That timestamp is
+`queue_updated_at`, moved by `touch_queue()` when the queue itself changes.
+Everything else, including pings, readiness and seeks, uses `touch()`. Mixing
+them up makes every reconnect look like a new playlist.
+
 ## Liveness is the hub's to answer
 
 A group resumes only once every member it is waiting on reports ready, so

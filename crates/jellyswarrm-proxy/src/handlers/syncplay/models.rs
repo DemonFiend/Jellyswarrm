@@ -244,7 +244,11 @@ pub(super) struct SyncPlayGroup {
     pub shuffle_mode: GroupShuffleMode,
     pub repeat_mode: GroupRepeatMode,
     pub waiting_resume_playing: bool,
+    /// When anything about the group last changed.
     pub last_updated_at: DateTime<Utc>,
+    /// When the play queue last changed. Clients restart playback on a queue
+    /// newer than theirs, so this must not move for anything else.
+    pub queue_updated_at: DateTime<Utc>,
 }
 
 impl SyncPlayGroup {
@@ -274,6 +278,15 @@ impl SyncPlayGroup {
 
     pub fn touch(&mut self) {
         self.last_updated_at = Utc::now();
+    }
+
+    /// Record a change to the play queue itself, which every client must apply.
+    pub fn touch_queue(&mut self) {
+        // Clients compare in milliseconds, so successive changes must differ by
+        // at least one to be told apart.
+        self.queue_updated_at =
+            Utc::now().max(self.queue_updated_at + chrono::Duration::milliseconds(1));
+        self.touch();
     }
 
     pub fn set_position(&mut self, position_ticks: i64, when: DateTime<Utc>) {

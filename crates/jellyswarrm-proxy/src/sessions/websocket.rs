@@ -68,19 +68,20 @@ async fn handle(state: AppState, session: SessionContext, socket: WebSocket) {
         tokio::select! {
             outbound = rx.recv() => {
                 let Some(text) = outbound else { break "outbound queue closed"; };
-                if !transport.is_current(&session.session_id, generation) { break "replaced in the hub (outbound)"; }
+                if !transport.is_current(&session.session_id, generation) { break "no longer registered (outbound)"; }
                 if !tokio::time::timeout(Duration::from_secs(10), sender.send(Message::Text(text.into()))).await.is_ok_and(|r| r.is_ok()) { break "outbound write failed or timed out"; }
             }
             inbound = receiver.next() => {
                 let Some(Ok(inbound)) = inbound else { break "inbound stream ended or errored"; };
-                if !transport.is_current(&session.session_id, generation) { break "replaced in the hub (inbound)"; }
+                if !transport.is_current(&session.session_id, generation) { break "no longer registered (inbound)"; }
                 inbound_frames += 1;
                 last_inbound = Instant::now();
+                transport.mark_active(&session.session_id, generation);
                 state.client_sessions.touch(&session.session_id).await;
                 match inbound {
                     Message::Text(text) => if let Ok(message) = serde_json::from_str::<InboundMessage>(&text) {
                         match message.message_type.to_ascii_lowercase().as_str() {
-                            "keepalive" => { let _ = transport.send(&session.session_id, "KeepAlive", &serde_json::Value::Null); }
+                            "keepalive" => { let _ = transport.send_on(&session.session_id, generation, "KeepAlive", &serde_json::Value::Null); }
                             "sessionsstart" => if let Some((delay, period)) = subscription_interval(&message.data) {
                                 ever_subscribed = true;
                                 subscription = Some((Instant::now() + delay, period));
@@ -97,9 +98,9 @@ async fn handle(state: AppState, session: SessionContext, socket: WebSocket) {
                 }
             }
             _ = interval.tick() => {
-                // Split for the log's sake: being replaced and going quiet are
-                // the same shutdown but very different diagnoses.
-                if !transport.is_current(&session.session_id, generation) { break "replaced in the hub (tick)"; }
+                // Split for the log's sake: being dropped from the hub and going
+                // quiet are the same shutdown but very different diagnoses.
+                if !transport.is_current(&session.session_id, generation) { break "no longer registered (tick)"; }
                 if last_inbound.elapsed() > Duration::from_secs(60) { break "no inbound frame for 60s"; }
                 if auth_check.elapsed() >= Duration::from_secs(15) {
                     let Some(current) = state.client_sessions.get(&session.session_id).await else { break "session gone from the store"; };
@@ -121,7 +122,7 @@ async fn handle(state: AppState, session: SessionContext, socket: WebSocket) {
                         match snapshots(&state, &session.user.id).await {
                             Ok(sessions) => {
                                 if let Err(status) =
-                                    transport.send(&session.session_id, "Sessions", &sessions)
+                                    transport.send_on(&session.session_id, generation, "Sessions", &sessions)
                                 {
                                     debug!(session_id = %session.session_id, %status, "Skipped a session snapshot push");
                                 }

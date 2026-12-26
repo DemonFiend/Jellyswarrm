@@ -146,6 +146,9 @@ impl Fixture {
         let routes = jellyswarrm_macros::lowercase_routes! {
             Router::new().merge(router()).route("/socket", get(websocket))
                 .route("/SyncPlay/New", axum::routing::post(crate::handlers::syncplay::create_group))
+                .route("/SyncPlay/SetNewQueue", axum::routing::post(crate::handlers::syncplay::set_new_queue))
+                .route("/SyncPlay/Ping", axum::routing::post(crate::handlers::syncplay::ping))
+                .route("/SyncPlay/Ready", axum::routing::post(crate::handlers::syncplay::ready))
                 .route("/{*path}", axum::routing::any(crate::proxy_handler))
                 .fallback(crate::proxy_handler)
         };
@@ -975,4 +978,108 @@ async fn distinct_clients_with_the_same_device_id_are_not_merged() {
             .await,
         a
     );
+}
+
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The next message matching `wanted`, or `None` if the socket closes or stays
+/// quiet first.
+async fn next_matching(ws: &mut ClientSocket, wanted: impl Fn(&Value) -> bool) -> Option<Value> {
+    timeout(Duration::from_secs(2), async {
+        while let Some(Ok(message)) = ws.next().await {
+            if let Message::Text(text) = message {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if wanted(&value) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Jellyfin Web 12 holds two sockets for one device: its SDK reconnects the
+/// socket it replaced as well as opening the replacement. If one evicts the
+/// other, each eviction schedules a reconnect that evicts back, once a second
+/// and without end. Jellyfin itself lets them coexist.
+#[tokio::test]
+async fn sockets_sharing_a_device_do_not_evict_each_other() {
+    let f = Fixture::new().await;
+    let keep_alive = || Message::Text(json!({"MessageType":"KeepAlive"}).to_string().into());
+    let is_keep_alive = |m: &Value| m["MessageType"] == "KeepAlive";
+    let mut first = f.socket("tv").await;
+    let mut second = f.socket("tv").await;
+    // Long enough for the server's housekeeping tick to run.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Each is answered on the socket that asked.
+    first.send(keep_alive()).await.unwrap();
+    assert!(next_matching(&mut first, is_keep_alive).await.is_some());
+    second.send(keep_alive()).await.unwrap();
+    assert!(next_matching(&mut second, is_keep_alive).await.is_some());
+
+    // One command is delivered once, to the socket used most recently.
+    let id = f.state.client_sessions.for_user(f.user.id.as_str()).await[0]
+        .id
+        .clone();
+    let transport = &f.state.client_sessions.transport;
+    transport.send(&id, "Play", &json!({})).unwrap();
+    assert!(next_matching(&mut second, |m| m["MessageType"] == "Play")
+        .await
+        .is_some());
+    assert!(timeout(Duration::from_millis(200), first.next())
+        .await
+        .is_err());
+
+    // Losing one of them is not losing the client.
+    second.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(transport.is_connected(&id));
+    transport.send(&id, "Play", &json!({})).unwrap();
+    assert!(next_matching(&mut first, |m| m["MessageType"] == "Play")
+        .await
+        .is_some());
+}
+
+/// The client applies a play queue only if its `LastUpdate` is newer than the
+/// one it holds, and applying one restarts playback. Pings and readiness
+/// reports arrive constantly and do not change the queue, so they must not make
+/// the copy resent on reconnect look new.
+#[tokio::test]
+async fn a_queue_resent_after_pings_and_reports_is_recognisably_the_same_queue() {
+    let f = Fixture::new().await;
+    let is_queue = |m: &Value| m["Data"]["Type"] == "PlayQueue";
+    let post = |path: &'static str, body: Value| {
+        let request = f
+            .request(reqwest::Method::POST, path, &f.user, "tv")
+            .json(&body);
+        async move { assert!(request.send().await.unwrap().status().is_success()) }
+    };
+    let mut socket = f.socket("tv").await;
+    post("/SyncPlay/New", json!({"GroupName":"party"})).await;
+    post(
+        "/SyncPlay/SetNewQueue",
+        json!({"PlayingQueue":[f.items[0]],"PlayingItemPosition":0,"StartPositionTicks":0}),
+    )
+    .await;
+    let original = next_matching(&mut socket, is_queue).await.unwrap()["Data"]["Data"].clone();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    post("/SyncPlay/Ping", json!({"Ping":12.0})).await;
+    post(
+        "/SyncPlay/Ready",
+        json!({"When":chrono::Utc::now(),"PositionTicks":0,"IsPlaying":true,
+            "PlaylistItemId":original["Playlist"][0]["PlaylistItemId"]}),
+    )
+    .await;
+    drop(socket);
+
+    let mut socket = f.socket("tv").await;
+    let resent = next_matching(&mut socket, is_queue).await.unwrap()["Data"]["Data"].clone();
+    assert_eq!(resent["LastUpdate"], original["LastUpdate"]);
+    assert_eq!(resent["Playlist"], original["Playlist"]);
 }

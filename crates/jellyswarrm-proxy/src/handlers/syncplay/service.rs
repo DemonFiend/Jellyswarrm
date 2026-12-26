@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{mpsc, RwLock};
@@ -152,15 +152,50 @@ impl SyncPlayState {
         reason: PlayQueueUpdateReason,
     ) {
         let sessions: Vec<_> = group.participants.keys().cloned().collect();
-        self.send_queue_update_to(group, reason, sessions);
+        self.send_queue(
+            group,
+            reason,
+            sessions,
+            group.queue_updated_at,
+            group.start_position_ticks,
+        );
     }
 
-    /// Send a play-queue update to specific sessions.
+    /// Resend the current play queue to specific sessions.
+    ///
+    /// It keeps the time the queue last changed, so a client that already has
+    /// it recognises it and carries on playing. A client that does not have it
+    /// starts at `StartPositionTicks` plus the time since `LastUpdate`, so the
+    /// position is dated back to match; it can be negative for that reason.
     pub(super) fn send_queue_update_to(
         &mut self,
         group: &SyncPlayGroup,
         reason: PlayQueueUpdateReason,
         sessions: Vec<String>,
+    ) {
+        let now = Utc::now();
+        let age_ms = (now - group.queue_updated_at).num_milliseconds().max(0);
+        let position_ticks = if group.playing_item_index.is_some() {
+            group.estimated_position_ticks(now) - age_ms.saturating_mul(10_000)
+        } else {
+            group.start_position_ticks
+        };
+        self.send_queue(
+            group,
+            reason,
+            sessions,
+            group.queue_updated_at,
+            position_ticks,
+        );
+    }
+
+    fn send_queue(
+        &mut self,
+        group: &SyncPlayGroup,
+        reason: PlayQueueUpdateReason,
+        sessions: Vec<String>,
+        last_update: DateTime<Utc>,
+        start_position_ticks: i64,
     ) {
         let playing_item_index = group
             .playing_item_index
@@ -170,10 +205,10 @@ impl SyncPlayState {
 
         let update = PlayQueueUpdate {
             reason,
-            last_update: group.last_updated_at,
+            last_update,
             playlist: group.playlist.clone(),
             playing_item_index,
-            start_position_ticks: group.start_position_ticks,
+            start_position_ticks,
             is_playing: group.is_playing,
             shuffle_mode: group.shuffle_mode,
             repeat_mode: group.repeat_mode,
@@ -336,12 +371,12 @@ impl SyncPlayService {
                 // Reconnecting is not an event in the group's life, only in one
                 // member's connection, so leave the group exactly as it was.
                 //
-                // In particular do not `touch()` it. The client ignores a play
-                // queue whose `LastUpdate` is not newer than the one it already
-                // holds, which is precisely how a redundant resync is meant to
-                // be absorbed - and bumping the timestamp first defeats that,
-                // so the client reads the snapshot as a new playlist and
-                // restarts playback. With a socket that reconnects often, that
+                // In particular the queue keeps its `queue_updated_at`. The
+                // client ignores a play queue whose `LastUpdate` is not newer
+                // than the one it already holds, which is precisely how a
+                // redundant resync is meant to be absorbed - and a later
+                // timestamp defeats that, so the client reads the snapshot as
+                // a new playlist and restarts playback. With a socket that reconnects often, that
                 // restarts playback just as often, and every restart's
                 // readiness report is broadcast to the whole group.
                 //
@@ -475,6 +510,7 @@ impl SyncPlayService {
             repeat_mode: super::models::GroupRepeatMode::RepeatNone,
             waiting_resume_playing: false,
             last_updated_at: Utc::now(),
+            queue_updated_at: Utc::now(),
         };
 
         state
@@ -550,10 +586,15 @@ impl SyncPlayService {
             GroupUpdateType::GroupJoined,
             serde_json::to_value(group.to_group_info()).unwrap_or(Value::Null),
         );
-        state.send_queue_update_to(
+        // A client keeps the last queue it saw after leaving, so one that
+        // rejoins would ignore the original timestamp. Joining must start
+        // playback, so date this copy now - for the joiner alone.
+        state.send_queue(
             &group,
             PlayQueueUpdateReason::NewPlaylist,
             vec![session.session_id.clone()],
+            group.last_updated_at.max(group.queue_updated_at),
+            group.estimated_position_ticks(Utc::now()),
         );
         if group.state == GroupStateType::Waiting {
             if group.waiting_resume_playing {
@@ -698,7 +739,6 @@ mod tests {
     use super::super::models::SyncPlayQueueItem;
     use super::*;
     use crate::{encryption::HashedPassword, user_authorization_service::LocalCredential};
-    use chrono::DateTime;
     use tokio::time::{timeout, Duration};
 
     fn make_user(id: &str, name: &str) -> User {
@@ -1531,7 +1571,7 @@ mod tests {
         );
     }
 
-    /// Reconnecting must leave the group's `last_updated_at` alone, because
+    /// Reconnecting must leave the group's `queue_updated_at` alone, because
     /// that timestamp is how the client recognises a play queue it already
     /// holds and declines to act on it. Bump it and every reconnect reads as a
     /// new playlist, so the client restarts playback - and with a socket that
@@ -1565,7 +1605,9 @@ mod tests {
                 for member in g.participants.values_mut() {
                     member.is_buffering = false;
                 }
-                g.last_updated_at = settled;
+                g.queue_updated_at = settled;
+                g.set_position(600_000_000, Utc::now());
+                g.last_updated_at = Utc::now();
             })
             .await;
         let _ = recv_many(&mut rx1, 16).await;
@@ -1579,7 +1621,7 @@ mod tests {
             .await
             .expect("group missing");
         assert_eq!(
-            snapshot.last_updated_at, settled,
+            snapshot.queue_updated_at, settled,
             "a reconnect must not restamp the queue"
         );
         assert_eq!(
@@ -1606,6 +1648,18 @@ mod tests {
         assert_eq!(
             last_update, settled,
             "the resent queue must carry its original timestamp so the client can ignore it"
+        );
+
+        // A client that lost its queue starts at StartPositionTicks plus the
+        // time since LastUpdate, which has to land where the group is now:
+        // sixty seconds in, however long ago the queue was set.
+        let start = queue["Data"]["Data"]["StartPositionTicks"]
+            .as_i64()
+            .expect("StartPositionTicks missing");
+        let resumed_at = start + (Utc::now() - last_update).num_milliseconds() * 10_000;
+        assert!(
+            (600_000_000..650_000_000).contains(&resumed_at),
+            "a reloaded client would resume at {resumed_at} ticks"
         );
     }
 }
