@@ -106,10 +106,6 @@ fn is_stale_client_update(
         .unwrap_or(false)
 }
 
-fn client_position_ticks(position_ticks: i64) -> i64 {
-    position_ticks.max(0)
-}
-
 async fn deny_library_access(
     state: &AppState,
     session: &SessionContext,
@@ -593,6 +589,11 @@ pub async fn unpause(
                 "SyncPlay unpause requested"
             );
             let delay_ms = group.ping_delay_ms();
+            // Someone may resume a group that is playing already.
+            group.freeze_at_estimated_position(Utc::now());
+            if group.state != GroupStateType::Playing {
+                group.expect_members_to_start();
+            }
             group.state = GroupStateType::Playing;
             group.is_playing = true;
             group.waiting_resume_playing = true;
@@ -725,7 +726,10 @@ pub async fn buffering(
                 position_ticks = payload.position_ticks,
                 "SyncPlay buffering update"
             );
-            let client_position = client_position_ticks(payload.position_ticks);
+            let client_position = SyncPlayGroup::reported_position_ticks(
+                payload.position_ticks,
+                group.estimated_position_ticks(when),
+            );
             let entering_waiting = group.state != GroupStateType::Waiting;
             let was_playing = group.state == GroupStateType::Playing && group.is_playing;
             if group.pending_position_ticks.is_none() {
@@ -795,12 +799,18 @@ pub async fn ready(
                 position_ticks = payload.position_ticks,
                 "SyncPlay ready update"
             );
-            let client_position = client_position_ticks(payload.position_ticks);
+            let client_position = SyncPlayGroup::reported_position_ticks(
+                payload.position_ticks,
+                group.estimated_position_ticks(when),
+            );
             if group.pending_position_ticks.is_none() && group.state != GroupStateType::Waiting {
                 if when > group.last_updated_at {
                     group.last_updated_at = when;
                 }
                 group.touch();
+                if group.state == GroupStateType::Playing && payload.is_playing {
+                    sync_state.member_started(group, &session_id, payload.position_ticks, when);
+                }
                 return;
             }
             group.state = GroupStateType::Waiting;
@@ -981,6 +991,230 @@ pub async fn get_utc_time(
         request_reception_time,
         response_transmission_time,
     }))
+}
+
+#[cfg(test)]
+mod late_start_tests {
+    //! Jellyfin Media Player reports ready before it has loaded anything, so
+    //! the group starts without it. What it sends is taken from its log.
+    use super::*;
+    use crate::sessions::tests::Fixture;
+    use serde_json::{json, Value};
+    use tokio::sync::mpsc;
+
+    const START: i64 = 16_162_390_000;
+
+    struct Party {
+        f: Fixture,
+        item: Uuid,
+        members: Vec<(SessionContext, mpsc::Receiver<String>)>,
+    }
+
+    impl Party {
+        /// A group that began playing at `START` some time ago, as far as the
+        /// server is concerned.
+        async fn started(size: usize, seconds_ago: i64) -> Self {
+            let f = Fixture::new().await;
+            let mut members = Vec::new();
+            for i in 0..size {
+                let session = f.session(&format!("device-{i}")).await;
+                let (tx, rx) = mpsc::channel::<String>(64);
+                f.state
+                    .syncplay
+                    .register_websocket(session.session_id.clone(), tx)
+                    .await;
+                members.push((session, rx));
+            }
+            let service = &f.state.syncplay;
+            let host = members[0].0.clone();
+            let group = service.create_group(&host, "party".into()).await.unwrap();
+            for (session, _) in &members[1..] {
+                assert!(service.join_group(session, group.group_id, None).await);
+            }
+            let item = Uuid::new_v4();
+            let _ = service
+                .with_group_for_session(&host, |group, _| {
+                    group.playlist = vec![SyncPlayQueueItem {
+                        item_id: "media".into(),
+                        playlist_item_id: item,
+                    }];
+                    group.playing_item_index = Some(0);
+                    group.set_position(START, Utc::now());
+                    group.pending_position_ticks = Some(START);
+                    group.transition_to_waiting(true);
+                })
+                .await;
+            let mut party = Self { f, item, members };
+            // Both the real first report and JMP's premature one start the group.
+            for i in 0..size {
+                party.report(i, 0, false).await;
+            }
+            party.rewind_clock(seconds_ago).await;
+            party.commands(0);
+            for i in 0..size {
+                party.commands(i);
+            }
+            party
+        }
+
+        /// Let `seconds` pass for the group without waiting for them.
+        async fn rewind_clock(&self, seconds: i64) {
+            let _ = self
+                .f
+                .state
+                .syncplay
+                .with_group_for_session(&self.members[0].0, |group, _| {
+                    assert_eq!(group.state, GroupStateType::Playing);
+                    group.position_base_when = Utc::now() - Duration::seconds(seconds);
+                })
+                .await;
+        }
+
+        async fn report(&self, member: usize, position_ticks: i64, is_playing: bool) {
+            let body = serde_json::from_value(json!({
+                "When": Utc::now(), "PositionTicks": position_ticks,
+                "IsPlaying": is_playing, "PlaylistItemId": self.item,
+            }))
+            .unwrap();
+            ready(
+                State(self.f.state.clone()),
+                self.members[member].0.clone(),
+                Json(body),
+            )
+            .await
+            .unwrap();
+        }
+
+        /// The playback commands a member has been sent since last asked.
+        fn commands(&mut self, member: usize) -> Vec<Value> {
+            let mut commands = Vec::new();
+            while let Ok(text) = self.members[member].1.try_recv() {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                if message["MessageType"] == "SyncPlayCommand" {
+                    commands.push(message["Data"].clone());
+                }
+            }
+            commands
+        }
+
+        async fn group_seconds(&self) -> f64 {
+            let group = self
+                .f
+                .state
+                .syncplay
+                .get_group_snapshot_for_session(&self.members[0].0.session_id)
+                .await
+                .unwrap();
+            group.estimated_position_ticks(Utc::now()) as f64 / 1e7
+        }
+    }
+
+    fn names(commands: &[Value]) -> Vec<&str> {
+        commands
+            .iter()
+            .map(|c| c["Command"].as_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_group_clock_waits_for_the_first_member_that_really_starts() {
+        let mut party = Party::started(2, 7).await;
+        // 1616 s, which JMP reports in seconds where milliseconds are meant.
+        party.report(0, 16_160_000, true).await;
+        let now = party.group_seconds().await;
+        assert!((1615.5..1618.0).contains(&now), "group is at {now}");
+        // Nobody is interrupted: a lone Unpause leaves a playing client alone.
+        assert_eq!(names(&party.commands(0)), ["Unpause"]);
+        assert_eq!(names(&party.commands(1)), ["Unpause"]);
+        // The second one starts moments later and is close enough.
+        party.report(1, 16_162_390_000, true).await;
+        assert!(party.commands(0).is_empty() && party.commands(1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_member_starting_after_the_others_is_moved_to_the_group() {
+        for (late_position, unit) in [(16_160_000, "seconds"), (START, "milliseconds")] {
+            let mut party = Party::started(2, 0).await;
+            party.report(0, START, true).await;
+            party.rewind_clock(7).await;
+            assert!(party.commands(0).is_empty());
+
+            party.report(1, late_position, true).await;
+            assert!(party.commands(0).is_empty(), "the others keep playing");
+            let commands = party.commands(1);
+            assert_eq!(names(&commands), ["Pause", "Unpause"], "{unit}");
+            let when = |c: &Value| -> chrono::DateTime<Utc> {
+                serde_json::from_value(c["When"].clone()).unwrap()
+            };
+            assert!(when(&commands[0]) < Utc::now(), "pauses at once");
+            let resumes_in = (when(&commands[1]) - Utc::now()).num_milliseconds();
+            assert!((500..=2000).contains(&resumes_in), "{resumes_in}");
+            // It resumes where the group will be by then.
+            let target = commands[1]["PositionTicks"].as_i64().unwrap() as f64 / 1e7;
+            assert_eq!(commands[0]["PositionTicks"], commands[1]["PositionTicks"]);
+            let expected = party.group_seconds().await + resumes_in as f64 / 1000.0;
+            assert!((target - expected).abs() < 0.2, "{target} vs {expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_that_stays_late_is_not_restarted_forever() {
+        let mut party = Party::started(2, 0).await;
+        party.report(0, START, true).await;
+        party.rewind_clock(7).await;
+        let mut moved = 0;
+        for _ in 0..6 {
+            party.report(1, 16_160_000, true).await;
+            moved += usize::from(!party.commands(1).is_empty());
+        }
+        assert_eq!(moved, 2);
+    }
+
+    #[tokio::test]
+    async fn reports_that_show_no_real_lag_change_nothing() {
+        let mut party = Party::started(2, 0).await;
+        party.report(0, START, true).await;
+        party.rewind_clock(7).await;
+        // In step, paused, or still not loaded.
+        for (position, is_playing) in [
+            (START + 70_000_000, true),
+            (16_230_000, true),
+            (16_160_000, false),
+            (0, true),
+        ] {
+            party.report(1, position, is_playing).await;
+            assert!(party.commands(1).is_empty(), "{position} {is_playing}");
+        }
+        let now = party.group_seconds().await;
+        assert!((1622.5..1625.0).contains(&now), "group is at {now}");
+    }
+
+    #[tokio::test]
+    async fn buffering_while_paused_does_not_send_the_group_to_the_beginning() {
+        let party = Party::started(1, 0).await;
+        let host = party.members[0].0.clone();
+        let app = || State(party.f.state.clone());
+        pause(app(), host.clone()).await.unwrap();
+        let body = serde_json::from_value(json!({
+            "When": Utc::now(), "PositionTicks": 16_160_000,
+            "IsPlaying": false, "PlaylistItemId": party.item,
+        }))
+        .unwrap();
+        buffering(app(), host, Json(body)).await.unwrap();
+        party.report(0, 16_160_000, false).await;
+        let now = party.group_seconds().await;
+        assert!((1615.5..1618.0).contains(&now), "group is at {now}");
+    }
+
+    #[tokio::test]
+    async fn resuming_a_playing_group_does_not_rewind_it() {
+        let party = Party::started(1, 60).await;
+        unpause(State(party.f.state.clone()), party.members[0].0.clone())
+            .await
+            .unwrap();
+        let now = party.group_seconds().await;
+        assert!((1676.0..1678.0).contains(&now), "group is at {now}");
+    }
 }
 
 #[cfg(test)]

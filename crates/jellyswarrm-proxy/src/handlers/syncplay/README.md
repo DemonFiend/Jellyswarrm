@@ -16,6 +16,20 @@ it holds, and applying one restarts playback. That timestamp is
 Everything else, including pings, readiness and seeks, uses `touch()`. Mixing
 them up makes every reconnect look like a new playlist.
 
+## "Ready" does not mean loaded
+
+Jellyfin Media Player reports ready before it has loaded anything, so the group starts
+without it. That report cannot be ignored, because JMP only loads, and reports again, once
+told to play. Instead, a member's first report of really playing is compared with the
+group (`member_started`). If it is over two seconds behind:
+
+- and nobody else has started, the group clock moves back to it;
+- and others have, it alone is paused and resumed at the group's position, at most twice
+  per start so that a slow member can never loop.
+
+JMP also reports positions a thousand times too small. Read every reported position through
+`reported_position_ticks`, or one report can send the group back to the beginning.
+
 ## Liveness is the hub's to answer
 
 A group resumes only once every member it is waiting on reports ready, so

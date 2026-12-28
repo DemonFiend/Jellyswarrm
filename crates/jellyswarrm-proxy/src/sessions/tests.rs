@@ -21,8 +21,8 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-struct Fixture {
-    state: AppState,
+pub(crate) struct Fixture {
+    pub(crate) state: AppState,
     user: User,
     other: User,
     upstreams: Vec<wiremock::MockServer>,
@@ -54,7 +54,18 @@ fn auth(user: &User, id: &str) -> String {
     .to_header_value()
 }
 impl Fixture {
-    async fn new() -> Self {
+    /// The session one of the user's devices gets.
+    pub(crate) async fn session(&self, id: &str) -> SessionContext {
+        SessionContext {
+            session_id: self
+                .state
+                .client_sessions
+                .ensure(&self.user, &self.user.virtual_key, Some(&device(id)))
+                .await,
+            user: self.user.clone(),
+        }
+    }
+    pub(crate) async fn new() -> Self {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")

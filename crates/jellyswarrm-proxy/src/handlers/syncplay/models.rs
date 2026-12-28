@@ -220,6 +220,10 @@ pub(super) struct GroupParticipant {
     /// The item id this member was last told to correct to, so the same
     /// correction is never sent twice. See `try_send_playlist_correction`.
     pub last_correction_for: Option<Uuid>,
+    /// Whether this member has reported playing since the group last started.
+    pub has_started: bool,
+    /// How often it was moved to the group's position since then.
+    pub realignments: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -317,6 +321,33 @@ impl SyncPlayGroup {
         let position_ticks = self.estimated_position_ticks(now);
         self.set_position(position_ticks, now);
         position_ticks
+    }
+
+    /// Read a position a client reported, given roughly where it should be.
+    ///
+    /// Positions are ticks of 100 ns, but Jellyfin Media Player hands the web
+    /// client whole seconds where it expects milliseconds, so its reports are a
+    /// thousand times too small. Take whichever reading is closer.
+    pub fn reported_position_ticks(reported: i64, expected: i64) -> i64 {
+        let reported = reported.max(0);
+        if reported == 0 || reported % 10_000 != 0 {
+            return reported;
+        }
+        // Half a second on average is lost to its rounding down.
+        let from_seconds = reported.saturating_mul(1000).saturating_add(5_000_000);
+        if from_seconds.abs_diff(expected) < reported.abs_diff(expected) {
+            from_seconds
+        } else {
+            reported
+        }
+    }
+
+    /// The group is about to play, and no member has been heard doing so yet.
+    pub fn expect_members_to_start(&mut self) {
+        for member in self.participants.values_mut() {
+            member.has_started = false;
+            member.realignments = 0;
+        }
     }
 
     /// Collect all media item IDs from the playlist.

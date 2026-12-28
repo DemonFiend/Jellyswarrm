@@ -5,7 +5,7 @@ mod http;
 mod models;
 mod service;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) mod transport;
 mod websocket;
 

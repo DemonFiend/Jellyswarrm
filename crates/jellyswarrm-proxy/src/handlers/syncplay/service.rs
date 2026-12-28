@@ -21,6 +21,11 @@ use super::models::{
 };
 
 pub(crate) const DEFAULT_PING_MS: i64 = 500;
+
+/// How far behind the group a member may start before it is worth correcting.
+const MAX_START_LAG_TICKS: i64 = 20_000_000;
+/// Attempts per start: a second one covers a slow seek, more would only annoy.
+const MAX_REALIGNMENTS: u8 = 2;
 const WEBSOCKET_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -119,6 +124,23 @@ impl SyncPlayState {
         delay_ms: i64,
     ) {
         let when = Utc::now() + chrono::Duration::milliseconds(delay_ms.max(0));
+        self.send_command(
+            group,
+            group.participants.keys(),
+            command,
+            position_ticks,
+            when,
+        );
+    }
+
+    fn send_command<'a>(
+        &mut self,
+        group: &SyncPlayGroup,
+        session_ids: impl IntoIterator<Item = &'a String>,
+        command: SendCommandType,
+        position_ticks: Option<i64>,
+        when: DateTime<Utc>,
+    ) {
         let cmd = SendCommandEnvelope {
             group_id: group.group_id,
             playlist_item_id: group.current_playlist_item_id(),
@@ -127,9 +149,106 @@ impl SyncPlayState {
             command,
             emitted_at: Utc::now(),
         };
-        for session_id in group.participants.keys() {
+        for session_id in session_ids {
             self.send_to_session(session_id, "SyncPlayCommand", &cmd);
         }
+    }
+
+    /// A member reported playing while the group is: bring the two together if
+    /// it started late.
+    ///
+    /// The group starts once everyone has reported ready, but Jellyfin Media
+    /// Player reports ready before it has loaded anything, so it really starts
+    /// several seconds later. Clients do not correct that by themselves unless
+    /// their user turned sync correction on. Its early report cannot simply be
+    /// ignored: it only loads and reports again once told to play.
+    pub(super) fn member_started(
+        &mut self,
+        group: &mut SyncPlayGroup,
+        session_id: &String,
+        reported_ticks: i64,
+        when: DateTime<Utc>,
+    ) {
+        let now = Utc::now();
+        let when = when.min(now);
+        let expected = group.estimated_position_ticks(when);
+        let position = SyncPlayGroup::reported_position_ticks(reported_ticks, expected);
+        if position + MAX_START_LAG_TICKS < group.start_position_ticks {
+            // Not even where the group started, so it has not loaded yet.
+            return;
+        }
+        let others_started = group
+            .participants
+            .iter()
+            .any(|(id, member)| id != session_id && member.has_started);
+        let start_delay_ms = group.ping_delay_ms();
+        let Some(member) = group.participants.get_mut(session_id) else {
+            return;
+        };
+        member.has_started = true;
+        let lag_ticks = expected - position;
+        if lag_ticks <= MAX_START_LAG_TICKS {
+            return;
+        }
+        let lag_ms = lag_ticks / 10_000;
+
+        if !others_started {
+            // Nobody is watching yet, so the group can start here and now
+            // without anyone missing or repeating anything. A client that is
+            // already playing obeys an Unpause by carrying on.
+            group.set_position(position, when);
+            let resume_at = now + chrono::Duration::milliseconds(start_delay_ms);
+            info!(
+                group_id = %group.group_id,
+                session_id = %session_id,
+                lag_ms,
+                "SyncPlay group clock moved back to its first member to start"
+            );
+            self.send_command(
+                group,
+                group.participants.keys(),
+                SendCommandType::Unpause,
+                Some(group.estimated_position_ticks(resume_at)),
+                resume_at,
+            );
+            return;
+        }
+
+        if member.realignments >= MAX_REALIGNMENTS {
+            return;
+        }
+        // Allow for the pause and seek; if that was not enough, the new
+        // position took loading too, about as long as the lag that remains.
+        let lead_ms = if member.realignments == 0 {
+            start_delay_ms.max(1500)
+        } else {
+            (lag_ms + 1500).min(10_000)
+        };
+        member.realignments += 1;
+        let resume_at = now + chrono::Duration::milliseconds(lead_ms);
+        let target = Some(group.estimated_position_ticks(resume_at));
+        info!(
+            group_id = %group.group_id,
+            session_id = %session_id,
+            lag_ms,
+            "Moving a SyncPlay member that started late to the group's position"
+        );
+        // Pausing seeks to the given position. It is dated back because a client
+        // forgets a command it has yet to carry out when the next one arrives.
+        self.send_command(
+            group,
+            [session_id],
+            SendCommandType::Pause,
+            target,
+            now - chrono::Duration::seconds(5),
+        );
+        self.send_command(
+            group,
+            [session_id],
+            SendCommandType::Unpause,
+            target,
+            resume_at,
+        );
     }
 
     /// Broadcast a state update to all group participants.
@@ -250,6 +369,7 @@ impl SyncPlayState {
         let (cmd, delay_ms) = if group.waiting_resume_playing {
             group.state = GroupStateType::Playing;
             group.is_playing = true;
+            group.expect_members_to_start();
             (SendCommandType::Unpause, group.ping_delay_ms())
         } else {
             group.state = GroupStateType::Paused;
@@ -477,6 +597,8 @@ impl SyncPlayService {
             is_connected: true,
             last_client_when: None,
             last_correction_for: None,
+            has_started: false,
+            realignments: 0,
         }
     }
 
