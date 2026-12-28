@@ -1256,19 +1256,50 @@ async fn a_cookieless_socket_belongs_to_the_only_device_with_its_user_agent() {
 async fn listing_groups_frees_a_socket_that_connected_before_it_could_be_identified() {
     let f = Fixture::new().await;
     let (_host, group) = hosted_group(&f).await;
-    let client = token_only(&f, "Phone/1.0");
-    let mut nameless = client.socket().await;
-    client.list_groups().await;
-    let closed = timeout(Duration::from_secs(2), async {
-        while let Some(Ok(message)) = nameless.next().await {
-            if message.is_close() {
-                break;
+    let stale = format!(
+        "jellyswarrm_device={}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&["Test", "Old", "old", "1"]).unwrap())
+    );
+    // Without a cookie the socket has no device, with a stale one the wrong device.
+    for cookie in [None, Some(stale)] {
+        let mut client = token_only(&f, "Phone/1.0");
+        client.cookie = cookie;
+        let mut misfiled = client.socket().await;
+        let response = client.list_groups().await;
+        let closed = timeout(Duration::from_secs(2), async {
+            while let Some(Ok(message)) = misfiled.next().await {
+                if message.is_close() {
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(closed.is_ok(), "the nameless socket stayed open");
-    let mut socket = client.socket().await;
-    assert_eq!(client.join(&group).await, StatusCode::NO_CONTENT);
-    assert!(next_matching(&mut socket, joined).await.is_some());
+        })
+        .await;
+        assert!(closed.is_ok(), "the misfiled socket stayed open");
+        let set = response.headers()["set-cookie"].to_str().unwrap();
+        client.cookie = Some(set.split(';').next().unwrap().to_string());
+        let mut socket = client.socket().await;
+        assert_eq!(client.join(&group).await, StatusCode::NO_CONTENT);
+        assert!(next_matching(&mut socket, joined).await.is_some());
+        end_user_sessions(&f.state, &f.other.id).await;
+    }
+}
+
+/// Only the caller's own misfiled socket is released: another device that has
+/// made requests of its own keeps its connection, same user agent or not.
+#[tokio::test]
+async fn listing_groups_leaves_other_devices_connected() {
+    let f = Fixture::new().await;
+    let client = token_only(&f, "Phone/1.0");
+    client
+        .request(reqwest::Method::GET, "/SyncPlay/List", "tablet")
+        .send()
+        .await
+        .unwrap();
+    let _tablet = client.socket().await;
+    let tablet = f.state.client_sessions.for_user(f.other.id.as_str()).await[0]
+        .id
+        .clone();
+    assert!(f.state.client_sessions.transport.is_connected(&tablet));
+    client.list_groups().await;
+    assert!(f.state.client_sessions.transport.is_connected(&tablet));
 }

@@ -258,7 +258,7 @@ pub async fn extract_request_infos(
             .await;
         state
             .client_sessions
-            .note_user_agent(&session_id, request.headers())
+            .note_request(&session_id, request.headers())
             .await;
     }
     let authenticated_user_id = user.as_ref().map(|user| user.id.clone());

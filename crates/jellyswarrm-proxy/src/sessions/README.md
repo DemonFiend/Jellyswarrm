@@ -37,6 +37,6 @@ from, in order:
    cookies.
 3. The user agent, if exactly one of the user's devices uses it. Never guess between two.
 
-A socket that still could not be identified is closed when its user next lists, creates or
+A socket that still has no device, or one that only an outdated cookie vouches for, is closed when its user next lists, creates or
 joins a group, so that the client reconnects as itself. All of this is an identity hint
 for an already authenticated user, never authentication.

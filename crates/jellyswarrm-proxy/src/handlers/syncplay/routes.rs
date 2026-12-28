@@ -221,7 +221,7 @@ async fn refuse_without_socket(state: &AppState, session: &SessionContext, actio
         action,
         "SyncPlay refused: this client has no websocket open under its session"
     );
-    crate::sessions::release_unidentified_sockets(state, session).await;
+    crate::sessions::release_misfiled_sockets(state, session).await;
 }
 
 pub async fn leave_group(
@@ -238,7 +238,7 @@ pub async fn list_groups(
     session: SessionContext,
 ) -> Result<Json<Vec<GroupInfoDto>>, StatusCode> {
     // The client lists groups on opening the menu, just before it can join one.
-    crate::sessions::release_unidentified_sockets(&state, &session).await;
+    crate::sessions::release_misfiled_sockets(&state, &session).await;
     let groups = state.syncplay.list_group_snapshots().await;
     let mut visible_groups = Vec::new();
     for group in groups {

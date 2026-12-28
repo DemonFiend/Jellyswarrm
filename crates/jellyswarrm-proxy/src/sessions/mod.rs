@@ -171,33 +171,33 @@ impl FromRequestParts<AppState> for SessionContext {
             .await;
         state
             .client_sessions
-            .note_user_agent(&session_id, &parts.headers)
+            .note_request(&session_id, &parts.headers)
             .await;
         Ok(Self { user, session_id })
     }
 }
 
-/// Give a client whose socket could not be identified the chance to fix that.
+/// Give a client whose socket was filed under another session a chance to fix that.
 ///
 /// An idle client reconnects after a proxy restart before making any request
-/// that would name it, so its socket ends up in a nameless session and would
-/// stay there. Now that a request has named it, close such sockets: the client
+/// that would name it, so its socket ends up in a nameless session, or in that of
+/// the device an outdated cookie names, and would stay there. Now that a request has named it, close such sockets: the client
 /// reconnects within a second and is recognised.
-pub(crate) async fn release_unidentified_sockets(state: &AppState, session: &SessionContext) {
+pub(crate) async fn release_misfiled_sockets(state: &AppState, session: &SessionContext) {
     let transport = &state.client_sessions.transport;
     if transport.is_connected(&session.session_id) {
         return;
     }
     for id in state
         .client_sessions
-        .unidentified_siblings(&session.session_id)
+        .misfiled_siblings(&session.session_id)
         .await
     {
         if transport.is_connected(&id) && !state.syncplay.is_group_member(&id).await {
             tracing::info!(
                 session_id = %session.session_id,
-                unidentified_session_id = %id,
-                "Closing a socket that connected without naming its device, so it can reconnect"
+                misfiled_session_id = %id,
+                "Closing a socket filed under another session, so its client can reconnect as itself"
             );
             transport.remove(&id);
         }

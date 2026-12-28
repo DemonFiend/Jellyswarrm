@@ -21,6 +21,9 @@ pub struct ClientSession {
     pub(super) token: String,
     /// Tells apart the devices of one user when a socket names none.
     user_agent: Option<String>,
+    /// Whether an HTTP request ever named this device. If only sockets did, its
+    /// identity may come from an outdated cookie.
+    seen_over_http: bool,
     pub capabilities: Capabilities,
     pub last_activity: DateTime<Utc>,
     pub play_state: Value,
@@ -216,6 +219,7 @@ impl ClientSessionService {
                 user_name: user.original_username.clone(),
                 token: token.into(),
                 user_agent: None,
+                seen_over_http: false,
                 device: device.unwrap_or(Device {
                     client: "Unknown".into(),
                     device: "Unknown".into(),
@@ -234,11 +238,12 @@ impl ClientSessionService {
         id
     }
 
-    pub async fn note_user_agent(&self, id: &str, headers: &HeaderMap) {
-        if let (Some(user_agent), Some(entry)) =
-            (user_agent(headers), self.entries.write().await.get_mut(id))
-        {
-            entry.user_agent = Some(user_agent.to_string());
+    pub async fn note_request(&self, id: &str, headers: &HeaderMap) {
+        if let Some(entry) = self.entries.write().await.get_mut(id) {
+            entry.seen_over_http |= !super::is_websocket_upgrade(headers);
+            if let Some(user_agent) = user_agent(headers) {
+                entry.user_agent = Some(user_agent.to_string());
+            }
         }
     }
 
@@ -256,6 +261,7 @@ impl ClientSessionService {
         let mut matching = entries.values().filter(|s| {
             s.user_id == user.id
                 && s.token == token
+                && s.seen_over_http
                 && s.user_agent.as_deref() == Some(user_agent)
                 && Device::has_known_device_id(&s.device.device_id)
         });
@@ -263,9 +269,10 @@ impl ClientSessionService {
         matching.next().is_none().then_some(device)
     }
 
-    /// Sessions of the same user and token that never named a device, if this
-    /// one did.
-    pub async fn unidentified_siblings(&self, id: &str) -> Vec<String> {
+    /// Sessions that may hold a socket of this one: same user and token, and
+    /// either without a device, or with one that no request ever confirmed and
+    /// the same user agent. Empty unless this session names a device itself.
+    pub async fn misfiled_siblings(&self, id: &str) -> Vec<String> {
         let entries = self.entries.read().await;
         let Some(session) = entries
             .get(id)
@@ -278,7 +285,11 @@ impl ClientSessionService {
             .filter(|s| {
                 s.user_id == session.user_id
                     && s.token == session.token
-                    && !Device::has_known_device_id(&s.device.device_id)
+                    && (!Device::has_known_device_id(&s.device.device_id)
+                        || (!s.seen_over_http
+                            && s.user_agent.is_some()
+                            && s.user_agent == session.user_agent))
+                    && s.id != session.id
             })
             .map(|s| s.id.clone())
             .collect()
