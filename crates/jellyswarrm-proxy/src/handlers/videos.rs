@@ -67,6 +67,15 @@ async fn proxy_request(
 
     let status = resp.status();
     let mut headers = resp.headers().clone();
+    if status.is_client_error() || status.is_server_error() {
+        // Relayed as it is, so without this line the proxy looks like the cause.
+        warn!(
+            %status,
+            host = resp.url().host_str().unwrap_or_default(),
+            path = resp.url().path(),
+            "Upstream server refused a media request"
+        );
+    }
 
     // Drop hop-by-hop headers; Hyper will manage connection semantics downstream.
     remove_hop_by_hop_headers(&mut headers);
