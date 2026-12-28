@@ -125,6 +125,7 @@ correctness bug — check whether upstream fixed them, but do not drop them with
 | `a3a92bc` | Let a reconnecting client recognise the queue it already has |
 | `fda9f5e` | Name every exit from the client websocket loop |
 | `cb3092f` | Let one client hold several sockets, and date the queue only when it changes |
+| `db6a1d2` | Match a client's socket to its session without relying on login cookies |
 
 `54df2c3` is this document and `docs/plugin-federation.md`, `cb9be63` is a later revision
 of it, and `9767900` is this inventory plus the SyncPlay README's liveness invariant; none
