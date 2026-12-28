@@ -153,13 +153,28 @@ impl JsonProcessor<RequestProcessingContext> for RequestProcessor {
                 }
             }
         }
-        // Handle any other request-specific transformations
-        else {
-            // Handle any other request-specific transformations
+        // Jellyfin refuses a whole playback report over a fractional volume
+        else if json_context.depth == 0 && json_context.key.eq_ignore_ascii_case("VolumeLevel") {
+            if let Some(whole) = whole_volume(value) {
+                *value = whole;
+                result = result.mark_modified();
+            }
         }
 
         result
     }
+}
+
+/// The nearest whole volume, if `value` is a number written with a fraction.
+///
+/// `VolumeLevel` is an integer to Jellyfin, which answers 400 to a report that
+/// says otherwise and so loses the playback position with it. JMP computes the
+/// volume as `saved * 100` in floating point: 58 arrives as 57.99999999999999.
+pub(crate) fn whole_volume(value: &Value) -> Option<Value> {
+    value
+        .as_f64()
+        .filter(|_| value.is_f64())
+        .map(|volume| Value::from(volume.round() as i64))
 }
 
 fn last_segment(path: &str) -> &str {

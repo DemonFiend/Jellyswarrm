@@ -1,4 +1,5 @@
 use super::{models::Capabilities, transport::ConnectionHub};
+use crate::processors::request_processor::whole_volume;
 use crate::user_authorization_service::{Device, User};
 use crate::user_id::UserId;
 use axum::http::{HeaderMap, StatusCode};
@@ -409,6 +410,10 @@ impl ClientSessionService {
             if let Some(value) = field(key) {
                 s.play_state[key] = value.clone();
             }
+        }
+        // The report is observed as the client sent it, before it was corrected.
+        if let Some(whole) = whole_volume(&s.play_state["VolumeLevel"]) {
+            s.play_state["VolumeLevel"] = whole;
         }
         if let Some(queue) = field("NowPlayingQueue").and_then(Value::as_array) {
             // Copy only the public queue contract, not arbitrary client-supplied fields.

@@ -827,6 +827,57 @@ async fn telemetry_still_reaches_its_media_backend_and_updates_local_state() {
         .is_null());
 }
 
+/// JMP derives the volume as `saved * 100`, which at 58 is 57.99999999999999.
+/// Jellyfin reads it as an integer and answers 400 to the whole report, so the
+/// position in it is lost as well.
+#[tokio::test]
+async fn a_fractional_volume_does_not_cost_the_playback_report() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, ResponseTemplate,
+    };
+    let f = Fixture::new().await;
+    for server in &f.upstreams {
+        Mock::given(method("GET"))
+            .and(path("/System/Info/Public"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ServerName":"Test"})))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+    f.state.server_storage.check_servers_health().await;
+    let id = f
+        .state
+        .client_sessions
+        .ensure(&f.user, &f.user.virtual_key, Some(&device("tv")))
+        .await;
+    let response = f
+        .request(
+            reqwest::Method::POST,
+            "/Sessions/Playing/Progress",
+            &f.user,
+            "tv",
+        )
+        .json(&json!({"ItemId":f.items[0], "PositionTicks":12, "VolumeLevel":57.99999999999999}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let requests = f.upstreams[0].received_requests().await.unwrap();
+    let report = requests.iter().find(|r| r.method == "POST").unwrap();
+    let payload: Value = serde_json::from_slice(&report.body).unwrap();
+    assert_eq!(payload["VolumeLevel"], json!(58));
+    assert_eq!(payload["PositionTicks"], json!(12));
+
+    // The session list has the same integer contract.
+    let snapshot = f.state.client_sessions.get(&id).await.unwrap();
+    assert_eq!(snapshot.play_state["VolumeLevel"], json!(58));
+}
+
 #[tokio::test]
 async fn query_capabilities_filters_browse_and_admin_reset_are_local() {
     let f = Fixture::new().await;
