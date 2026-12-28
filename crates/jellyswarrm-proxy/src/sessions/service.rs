@@ -1,7 +1,7 @@
 use super::{models::Capabilities, transport::ConnectionHub};
 use crate::user_authorization_service::{Device, User};
 use crate::user_id::UserId;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -19,6 +19,8 @@ pub struct ClientSession {
     pub user_name: String,
     pub device: Device,
     pub(super) token: String,
+    /// Tells apart the devices of one user when a socket names none.
+    user_agent: Option<String>,
     pub capabilities: Capabilities,
     pub last_activity: DateTime<Utc>,
     pub play_state: Value,
@@ -49,6 +51,14 @@ impl ClientSession {
             "HasCustomDeviceName": false
         })
     }
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::USER_AGENT)?
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty())
 }
 
 pub struct ClientSessionService {
@@ -205,6 +215,7 @@ impl ClientSessionService {
                 user_id: user.id.clone(),
                 user_name: user.original_username.clone(),
                 token: token.into(),
+                user_agent: None,
                 device: device.unwrap_or(Device {
                     client: "Unknown".into(),
                     device: "Unknown".into(),
@@ -221,6 +232,56 @@ impl ClientSessionService {
             },
         );
         id
+    }
+
+    pub async fn note_user_agent(&self, id: &str, headers: &HeaderMap) {
+        if let (Some(user_agent), Some(entry)) =
+            (user_agent(headers), self.entries.write().await.get_mut(id))
+        {
+            entry.user_agent = Some(user_agent.to_string());
+        }
+    }
+
+    /// The device of this user and token whose requests carry the same user
+    /// agent. Two such devices cannot be told apart, so then there is no answer:
+    /// delivering one device's commands to another is worse than none.
+    pub async fn device_by_user_agent(
+        &self,
+        user: &User,
+        token: &str,
+        headers: &HeaderMap,
+    ) -> Option<Device> {
+        let user_agent = user_agent(headers)?;
+        let entries = self.entries.read().await;
+        let mut matching = entries.values().filter(|s| {
+            s.user_id == user.id
+                && s.token == token
+                && s.user_agent.as_deref() == Some(user_agent)
+                && Device::has_known_device_id(&s.device.device_id)
+        });
+        let device = matching.next()?.device.clone();
+        matching.next().is_none().then_some(device)
+    }
+
+    /// Sessions of the same user and token that never named a device, if this
+    /// one did.
+    pub async fn unidentified_siblings(&self, id: &str) -> Vec<String> {
+        let entries = self.entries.read().await;
+        let Some(session) = entries
+            .get(id)
+            .filter(|s| Device::has_known_device_id(&s.device.device_id))
+        else {
+            return Vec::new();
+        };
+        entries
+            .values()
+            .filter(|s| {
+                s.user_id == session.user_id
+                    && s.token == session.token
+                    && !Device::has_known_device_id(&s.device.device_id)
+            })
+            .map(|s| s.id.clone())
+            .collect()
     }
 
     pub async fn get(&self, id: &str) -> Option<ClientSession> {

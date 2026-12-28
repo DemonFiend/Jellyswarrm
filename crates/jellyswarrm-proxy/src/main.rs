@@ -873,6 +873,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enforce_read_only_api_keys,
             ))
             .layer(auth_layer)
+            .layer(middleware::from_fn(sessions::refresh_device_cookie))
             .with_state(app_state)
     }
     .route("/GetUTCTime", get(handlers::syncplay::get_utc_time));

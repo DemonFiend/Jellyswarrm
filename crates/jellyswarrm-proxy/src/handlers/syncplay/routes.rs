@@ -171,6 +171,7 @@ pub async fn create_group(
         .create_group(&session, payload.group_name)
         .await
     else {
+        refuse_without_socket(&state, &session, "create").await;
         return Err(StatusCode::CONFLICT);
     };
     Ok(Json(group))
@@ -205,10 +206,22 @@ pub async fn join_group(
         .join_group(&session, payload.group_id, expected_queue_item_ids)
         .await
     {
+        refuse_without_socket(&state, &session, "join").await;
         return Ok(StatusCode::CONFLICT);
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The client shows nothing useful for this refusal, so the log has to.
+async fn refuse_without_socket(state: &AppState, session: &SessionContext, action: &'static str) {
+    warn!(
+        session_id = %session.session_id,
+        user = %session.user.original_username,
+        action,
+        "SyncPlay refused: this client has no websocket open under its session"
+    );
+    crate::sessions::release_unidentified_sockets(state, session).await;
 }
 
 pub async fn leave_group(
@@ -224,6 +237,8 @@ pub async fn list_groups(
     State(state): State<AppState>,
     session: SessionContext,
 ) -> Result<Json<Vec<GroupInfoDto>>, StatusCode> {
+    // The client lists groups on opening the menu, just before it can join one.
+    crate::sessions::release_unidentified_sockets(&state, &session).await;
     let groups = state.syncplay.list_group_snapshots().await;
     let mut visible_groups = Vec::new();
     for group in groups {

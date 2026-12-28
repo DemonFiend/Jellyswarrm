@@ -16,11 +16,14 @@ pub use websocket::websocket;
 
 use crate::{
     request_preprocessing::resolve_request_identity_from_headers_uri,
-    user_authorization_service::User, AppState,
+    user_authorization_service::{Device, User},
+    AppState,
 };
 use axum::{
-    extract::FromRequestParts,
-    http::{request::Parts, StatusCode},
+    extract::{FromRequestParts, Request},
+    http::{request::Parts, HeaderMap, StatusCode},
+    middleware::Next,
+    response::Response,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
@@ -43,28 +46,63 @@ pub fn authentication_response(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("Unknown")
     });
-    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&metadata).expect("string array"));
-    let mut headers = axum::http::HeaderMap::new();
-    if let Ok(value) =
-        format!("jellyswarrm_device={encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
-            .parse()
-    {
+    let mut headers = HeaderMap::new();
+    if let Some(value) = device_cookie(metadata) {
         headers.insert(axum::http::header::SET_COOKIE, value);
     }
     (headers, axum::Json(response))
 }
 
-fn websocket_cookie_device(
-    headers: &axum::http::HeaderMap,
-) -> Option<crate::user_authorization_service::Device> {
-    if !headers
-        .get(axum::http::header::UPGRADE)?
-        .to_str()
-        .ok()?
-        .eq_ignore_ascii_case("websocket")
-    {
-        return None;
+/// `metadata` is the client, device name, device ID and version.
+fn device_cookie(metadata: [&str; 4]) -> Option<axum::http::HeaderValue> {
+    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&metadata).expect("string array"));
+    format!("jellyswarrm_device={encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
+        .parse()
+        .ok()
+}
+
+/// Keep the device cookie matching the device that is actually calling.
+///
+/// Setting it at login is not enough: a saved login outlives cleared cookies
+/// and may predate the cookie itself. Such a client's socket would belong to a
+/// different session than its requests, which breaks everything that needs
+/// both, SyncPlay above all.
+pub async fn refresh_device_cookie(request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let caller = ["authorization", "x-emby-authorization"]
+        .iter()
+        .filter_map(|name| headers.get(*name)?.to_str().ok())
+        .find_map(|value| crate::models::Authorization::parse_request(value).ok())
+        .filter(|auth| {
+            auth.token.is_some()
+                && auth.has_complete_metadata()
+                && Device::has_known_device_id(&auth.device_id)
+        });
+    let cookie = caller
+        .filter(|auth| {
+            cookie_device(headers)
+                .is_none_or(|d| d.device_id != auth.device_id || d.client != auth.client)
+        })
+        .and_then(|auth| {
+            device_cookie([&auth.client, &auth.device, &auth.device_id, &auth.version])
+        });
+    let mut response = next.run(request).await;
+    if let Some(cookie) = cookie.filter(|_| response.status().is_success()) {
+        response
+            .headers_mut()
+            .append(axum::http::header::SET_COOKIE, cookie);
     }
+    response
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn cookie_device(headers: &HeaderMap) -> Option<Device> {
     let value = headers
         .get(axum::http::header::COOKIE)?
         .to_str()
@@ -76,7 +114,7 @@ fn websocket_cookie_device(
     }
     let bytes = URL_SAFE_NO_PAD.decode(value).ok()?;
     let [client, device, device_id, version]: [String; 4] = serde_json::from_slice(&bytes).ok()?;
-    Some(crate::user_authorization_service::Device {
+    Some(Device {
         client,
         device,
         device_id,
@@ -113,19 +151,56 @@ impl FromRequestParts<AppState> for SessionContext {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        let device = identity
+        let mut device = identity
             .device
             .clone()
-            .filter(|d| {
-                crate::user_authorization_service::Device::has_known_device_id(&d.device_id)
-            })
-            .or_else(|| websocket_cookie_device(&parts.headers))
-            .or(identity.device);
+            .filter(|d| Device::has_known_device_id(&d.device_id));
+        if device.is_none() && is_websocket_upgrade(&parts.headers) {
+            device = cookie_device(&parts.headers);
+            if device.is_none() {
+                device = state
+                    .client_sessions
+                    .device_by_user_agent(&user, token, &parts.headers)
+                    .await;
+            }
+        }
+        let device = device.or(identity.device);
         let session_id = state
             .client_sessions
             .ensure(&user, token, device.as_ref())
             .await;
+        state
+            .client_sessions
+            .note_user_agent(&session_id, &parts.headers)
+            .await;
         Ok(Self { user, session_id })
+    }
+}
+
+/// Give a client whose socket could not be identified the chance to fix that.
+///
+/// An idle client reconnects after a proxy restart before making any request
+/// that would name it, so its socket ends up in a nameless session and would
+/// stay there. Now that a request has named it, close such sockets: the client
+/// reconnects within a second and is recognised.
+pub(crate) async fn release_unidentified_sockets(state: &AppState, session: &SessionContext) {
+    let transport = &state.client_sessions.transport;
+    if transport.is_connected(&session.session_id) {
+        return;
+    }
+    for id in state
+        .client_sessions
+        .unidentified_siblings(&session.session_id)
+        .await
+    {
+        if transport.is_connected(&id) && !state.syncplay.is_group_member(&id).await {
+            tracing::info!(
+                session_id = %session.session_id,
+                unidentified_session_id = %id,
+                "Closing a socket that connected without naming its device, so it can reconnect"
+            );
+            transport.remove(&id);
+        }
     }
 }
 
@@ -164,7 +239,7 @@ pub async fn decorate_authentication(
     auth: &crate::models::Authorization,
     response: &mut crate::models::AuthenticateResponse,
 ) {
-    let device = crate::user_authorization_service::Device {
+    let device = Device {
         client: auth.client.clone(),
         device: auth.device.clone(),
         device_id: auth.device_id.clone(),

@@ -346,7 +346,6 @@ impl SyncPlayService {
         state.transport.send(session_id, message_type, data)
     }
 
-    #[cfg(test)]
     pub(crate) async fn is_group_member(&self, session_id: &str) -> bool {
         self.state
             .read()

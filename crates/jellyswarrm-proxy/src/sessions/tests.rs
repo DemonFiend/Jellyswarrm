@@ -146,11 +146,14 @@ impl Fixture {
         let routes = jellyswarrm_macros::lowercase_routes! {
             Router::new().merge(router()).route("/socket", get(websocket))
                 .route("/SyncPlay/New", axum::routing::post(crate::handlers::syncplay::create_group))
+                .route("/SyncPlay/Join", axum::routing::post(crate::handlers::syncplay::join_group))
+                .route("/SyncPlay/List", get(crate::handlers::syncplay::list_groups))
                 .route("/SyncPlay/SetNewQueue", axum::routing::post(crate::handlers::syncplay::set_new_queue))
                 .route("/SyncPlay/Ping", axum::routing::post(crate::handlers::syncplay::ping))
                 .route("/SyncPlay/Ready", axum::routing::post(crate::handlers::syncplay::ready))
                 .route("/{*path}", axum::routing::any(crate::proxy_handler))
                 .fallback(crate::proxy_handler)
+                .layer(axum::middleware::from_fn(refresh_device_cookie))
         };
         let app = Router::new()
             .nest("/proxy", routes)
@@ -1082,4 +1085,190 @@ async fn a_queue_resent_after_pings_and_reports_is_recognisably_the_same_queue()
     let resent = next_matching(&mut socket, is_queue).await.unwrap()["Data"]["Data"].clone();
     assert_eq!(resent["LastUpdate"], original["LastUpdate"]);
     assert_eq!(resent["Playlist"], original["Playlist"]);
+}
+
+/// A second member's device, `phone`, as Jellyfin Web 12 presents it: its HTTP
+/// requests name the device, its socket carries nothing but the token.
+struct TokenOnlyClient<'a> {
+    f: &'a Fixture,
+    user_agent: &'static str,
+    cookie: Option<String>,
+}
+impl TokenOnlyClient<'_> {
+    async fn socket(&self) -> ClientSocket {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!(
+            "{}/socket?ApiKey={}",
+            self.f.url.replacen("http", "ws", 1),
+            self.f.other.virtual_key
+        )
+        .into_client_request()
+        .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("User-Agent", self.user_agent.parse().unwrap());
+        if let Some(cookie) = &self.cookie {
+            headers.insert("Cookie", cookie.parse().unwrap());
+        }
+        let (mut ws, _) = connect_async(request).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+        ws
+    }
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        device: &str,
+    ) -> reqwest::RequestBuilder {
+        let request = self
+            .f
+            .request(method, path, &self.f.other, device)
+            .header("User-Agent", self.user_agent);
+        match &self.cookie {
+            Some(cookie) => request.header("Cookie", cookie),
+            None => request,
+        }
+    }
+    async fn list_groups(&self) -> reqwest::Response {
+        let response = self
+            .request(reqwest::Method::GET, "/SyncPlay/List", "phone")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response
+    }
+    async fn join(&self, group: &Value) -> StatusCode {
+        self.request(reqwest::Method::POST, "/SyncPlay/Join", "phone")
+            .json(&json!({"GroupId": group["GroupId"]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+}
+fn token_only<'a>(f: &'a Fixture, user_agent: &'static str) -> TokenOnlyClient<'a> {
+    TokenOnlyClient {
+        f,
+        user_agent,
+        cookie: None,
+    }
+}
+async fn hosted_group(f: &Fixture) -> (ClientSocket, Value) {
+    let host = f.socket("tv").await;
+    let group = f
+        .request(reqwest::Method::POST, "/SyncPlay/New", &f.user, "tv")
+        .json(&json!({"GroupName":"party"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (host, group)
+}
+fn joined(m: &Value) -> bool {
+    m["Data"]["Type"] == "GroupJoined"
+}
+
+/// The device cookie used to be set only when logging in, so a client whose
+/// login predates it - or whose cookies were cleared - never had one, its
+/// socket belonged to a nameless session, and it could not join any group.
+#[tokio::test]
+async fn any_authenticated_request_restores_a_missing_or_stale_device_cookie() {
+    let f = Fixture::new().await;
+    let (_host, group) = hosted_group(&f).await;
+    let stale = format!(
+        "jellyswarrm_device={}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&["Test", "Old", "old", "1"]).unwrap())
+    );
+    for cookie in [None, Some(stale)] {
+        let mut client = token_only(&f, "Shared/1.0");
+        client.cookie = cookie;
+        let response = client.list_groups().await;
+        let set = response.headers()["set-cookie"].to_str().unwrap();
+        client.cookie = Some(set.split(';').next().unwrap().to_string());
+        // Another device of the same user with the same user agent leaves the
+        // cookie as the only thing that can tell them apart.
+        client
+            .request(reqwest::Method::GET, "/SyncPlay/List", "tablet")
+            .send()
+            .await
+            .unwrap();
+
+        let mut socket = client.socket().await;
+        assert_eq!(client.join(&group).await, StatusCode::NO_CONTENT);
+        assert!(next_matching(&mut socket, joined).await.is_some());
+        // Once it is right it is not sent again.
+        assert!(!client
+            .list_groups()
+            .await
+            .headers()
+            .contains_key("set-cookie"));
+    }
+    f.no_upstream_requests().await;
+}
+
+/// Without cookies at all (blocked, or a client served from another origin),
+/// the user agent identifies the device as long as only one device matches.
+#[tokio::test]
+async fn a_cookieless_socket_belongs_to_the_only_device_with_its_user_agent() {
+    let f = Fixture::new().await;
+    let (_host, group) = hosted_group(&f).await;
+    let client = token_only(&f, "Phone/1.0");
+    client.list_groups().await;
+    let mut socket = client.socket().await;
+    assert_eq!(client.join(&group).await, StatusCode::NO_CONTENT);
+    assert!(next_matching(&mut socket, joined).await.is_some());
+
+    // A different user agent, or two devices sharing one, is not guessed at.
+    let sessions = || async { f.state.client_sessions.for_user(f.other.id.as_str()).await };
+    let _stranger = token_only(&f, "Stranger/1.0").socket().await;
+    assert_eq!(sessions().await.len(), 2);
+    client
+        .request(reqwest::Method::GET, "/SyncPlay/List", "tablet")
+        .send()
+        .await
+        .unwrap();
+    let phone = sessions()
+        .await
+        .into_iter()
+        .find(|s| s.device.device_id == "phone")
+        .unwrap();
+    let before = f
+        .state
+        .client_sessions
+        .transport
+        .connection_count(&phone.id);
+    let _ambiguous = client.socket().await;
+    assert_eq!(
+        f.state
+            .client_sessions
+            .transport
+            .connection_count(&phone.id),
+        before
+    );
+}
+
+/// After the proxy restarts, an idle client reconnects its socket before it
+/// makes any request that would name it. Opening the group list has to free
+/// that nameless socket, so the client's reconnect lands on the right session.
+#[tokio::test]
+async fn listing_groups_frees_a_socket_that_connected_before_it_could_be_identified() {
+    let f = Fixture::new().await;
+    let (_host, group) = hosted_group(&f).await;
+    let client = token_only(&f, "Phone/1.0");
+    let mut nameless = client.socket().await;
+    client.list_groups().await;
+    let closed = timeout(Duration::from_secs(2), async {
+        while let Some(Ok(message)) = nameless.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the nameless socket stayed open");
+    let mut socket = client.socket().await;
+    assert_eq!(client.join(&group).await, StatusCode::NO_CONTENT);
+    assert!(next_matching(&mut socket, joined).await.is_some());
 }

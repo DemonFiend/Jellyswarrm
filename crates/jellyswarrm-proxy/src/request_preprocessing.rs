@@ -252,9 +252,13 @@ pub async fn extract_request_infos(
     let device = request_device(&request, auth.as_ref());
     let mut user = get_user_from_request(&auth, state).await?;
     if let (Some(user), Some(token)) = (user.as_ref(), auth.as_ref().and_then(|a| a.token_ref())) {
-        state
+        let session_id = state
             .client_sessions
             .ensure(user, token, device.as_ref())
+            .await;
+        state
+            .client_sessions
+            .note_user_agent(&session_id, request.headers())
             .await;
     }
     let authenticated_user_id = user.as_ref().map(|user| user.id.clone());

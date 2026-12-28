@@ -91,6 +91,11 @@ impl ConnectionHub {
             .is_some_and(|connections| connections.iter().any(|c| !c.sender.is_closed()))
     }
 
+    #[cfg(test)]
+    pub fn connection_count(&self, id: &str) -> usize {
+        self.0.lock().unwrap().get(id).map_or(0, Vec::len)
+    }
+
     /// Note that the client used this socket, making it the one `send` prefers.
     pub fn mark_active(&self, id: &str, generation: Uuid) {
         if let Some(connection) = self
